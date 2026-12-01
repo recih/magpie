@@ -13,4 +13,4 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: go test -tags nogui ./internal/gateway -run 'Test(RemoteMessages|RemoteMagpieNativeAPI|RemoteMagpieTakesClientsHeaders|SilentHeldStreamKeptAlive|QuietWholeReplyStreamed|RelayStreamErrorFrame)' -count=1 -timeout=5m
+      - run: go test -tags nogui ./internal/gateway -run 'Test(ClaudeTurnSentAgainWhileItsRunIsBusyBranchesOffItsSession|ClaudeForksAnsweringTheLeadsCallsEachGetAnAnswer|RemoteMessages|RemoteMagpieNativeAPI|RemoteMagpieTakesClientsHeaders|SilentHeldStreamKeptAlive|QuietWholeReplyStreamed|RelayStreamErrorFrame)' -count=1 -timeout=5m
