@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -124,5 +125,82 @@ func TestRemoteMessagesWholeAcrossQuietProxy(t *testing.T) {
 	New().Handler().ServeHTTP(rec, req)
 	if rec.Code != 200 || !strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") || !json.Valid(rec.Body.Bytes()) || !strings.Contains(rec.Body.String(), "hello") {
 		t.Fatalf("non-streaming client received %d %s %s", rec.Code, rec.Header(), rec.Body)
+	}
+}
+
+// A broken connection need not stop the remote generation before the client
+// sends the same tool result again. Keep the first handler alive past the
+// second reply so the overlap is guaranteed without depending on timing.
+func TestRemoteMessagesImmediateRetryAfterCut(t *testing.T) {
+	fresh(t)
+	var attempts atomic.Int32
+	release := make(chan struct{})
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/messages" {
+			http.NotFound(w, r)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		if !streamOf(body) || topGet(body, "messages").Get("2.content.0.tool_use_id").String() != "toolu_previous" {
+			t.Errorf("remote did not receive the previous tool result on a stream: %s", body)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch attempts.Add(1) {
+		case 1:
+			fmt.Fprint(w, sse(
+				`data: {"type":"message_start","message":{"id":"msg_lost","content":[]}}`,
+				`data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"Bash","id":"toolu_lost","input":{}}}`,
+				`data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{"}}`,
+			))
+			w.(http.Flusher).Flush()
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conn.Close()
+			<-release
+		case 2:
+			const message = `{"id":"msg_retry","type":"message","role":"assistant","model":"m1","content":[{"type":"tool_use","name":"Bash","id":"toolu_retry","input":{"command":"pwd"}}],"stop_reason":"tool_use","usage":{"input_tokens":3,"output_tokens":2}}`
+			for _, e := range anthropicWholeEvents([]byte(message)) {
+				b, _ := json.Marshal(e.data)
+				fmt.Fprintf(w, "event: %s\ndata: %s\n\n", e.name, b)
+			}
+		default:
+			t.Error("unexpected additional attempt")
+			http.Error(w, "unexpected request", 400)
+		}
+	}))
+	t.Cleanup(remote.Close)
+	t.Cleanup(func() { close(release) })
+	// Leave retries to the client so an automatic gateway retry cannot
+	// satisfy the test in place of the second HTTP request.
+	p := provider.Provider{ID: "office", Preset: provider.RemoteMagpiePreset, Key: "k", Chat: remote.URL, Anthropic: remote.URL, Models: []string{"m1"}, PassErrors: true}
+	if err := provider.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	local := httptest.NewServer(New().Handler())
+	t.Cleanup(local.Close)
+	const body = `{"model":"office/m1","stream":false,"max_tokens":50,"tools":[{"name":"Bash","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"go"},{"role":"assistant","content":[{"type":"tool_use","name":"Bash","id":"toolu_previous","input":{"command":"pwd"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_previous","content":"done"}]}]}`
+	send := func() (int, []byte) {
+		t.Helper()
+		res, err := local.Client().Post(local.URL+"/v1/messages", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, err := io.ReadAll(res.Body)
+		if err != nil || !json.Valid(b) {
+			t.Fatalf("wanted a complete JSON reply, got %s (%v)", b, err)
+		}
+		return res.StatusCode, b
+	}
+	if code, b := send(); code != 502 || topGet(b, "type").String() != "error" || strings.Contains(string(b), "toolu_lost") || attempts.Load() != 1 {
+		t.Fatalf("first request returned %d %s after %d attempts", code, b, attempts.Load())
+	}
+	code, b := send()
+	block := topGet(b, "content").Array()
+	if code != 200 || attempts.Load() != 2 || topGet(b, "id").String() != "msg_retry" || len(block) != 1 || block[0].Get("id").String() != "toolu_retry" || block[0].Get("input.command").String() != "pwd" {
+		t.Fatalf("client retry returned %d %s after %d attempts", code, b, attempts.Load())
 	}
 }
