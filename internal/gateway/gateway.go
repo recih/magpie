@@ -7624,6 +7624,10 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		// alone; to this API the item is its summary, as before
 		body = withoutClaudeSeals(body)
 	}
+	wholeMessages := proto == provider.Anthropic && p.IsRemoteMagpie() && !streamOf(body)
+	if wholeMessages {
+		body = withFields(body, map[string]any{"stream": true})
+	}
 	// a client that asked for one body, of an account that only streams:
 	// asked streamed, the stream read here (gathered)
 	var gather *gathered
@@ -8509,6 +8513,27 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		defer kept()
 	}
 	rd, sse := eventStream(res)
+	if wholeMessages && sse {
+		message, status, err := gatherMessages(rd)
+		if err != nil {
+			msg := nameOnce(p, err.Error())
+			if r.Context().Err() != nil {
+				status = 499
+			}
+			return writeError(w, proto, status, msg), msg, true
+		}
+		if status >= 400 {
+			res.StatusCode, res.Status = status, http.StatusText(status)
+			msg := providerError(p, res.Status, message)
+			u.ErrType = provider.ErrorType(message)
+			keepRetry(w.Header(), res.Header, message)
+			return writeVendorErrorFrom(w, proto, proto, p, res, msg, message), msg, true
+		}
+		// Run the assembled message through the ordinary whole-reply
+		// path, including tool ID repair, usage and request headers.
+		res.Header.Set("Content-Type", "application/json")
+		rd, sse = bytes.NewReader(message), false
+	}
 	client := w
 	if gather != nil {
 		w = gather

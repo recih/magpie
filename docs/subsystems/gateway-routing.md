@@ -4048,6 +4048,18 @@ whole conversation every turn. Codex says `store: false`, so
 - Tools and instructions still go every turn. The other magpie's kept
   turns are in memory only.
 
+### Whole Messages replies through a remote magpie
+
+When a Messages client asks for one JSON reply, the passthrough to a
+Remote magpie requests a stream. The remote gateway can flush keepalives
+while the model is quiet. The local gateway consumes them and assembles
+the native content blocks, tool inputs and usage. It releases the JSON
+on `message_stop`; a cut stream or a stream error produces an error
+without exposing partial tool calls. A remote that answers with JSON is
+handled by the ordinary whole-reply path.
+[`gatherMessages`](../../internal/gateway/gather_messages.go),
+[`TestRemoteMessagesWholeAcrossQuietProxy`](../../internal/gateway/gather_messages_test.go).
+
 ### Bodies to another magpie, against the one before
 
 Every request an agent makes is its whole conversation, and the hop to a
