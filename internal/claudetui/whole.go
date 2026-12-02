@@ -130,9 +130,14 @@ type pasteSpan struct{ start, end int }
 // Claude's generated opening tag ends a line, and its matching closing
 // tag starts one. Remember their byte offsets without copying the paste.
 func pasteWrappers(s string) []pasteSpan {
-	var spans []pasteSpan
-	var open pasteSpan
-	var id string
+	// Pair tags by id first. A paste can contain literal tag lines, even
+	// ones with the same id as the generated wrapper.
+	type pair struct {
+		open, close pasteSpan
+		previous    int // preceding unmatched opening with this id, one-based
+	}
+	var pairs []pair
+	pending := make(map[string]int)
 	for pos := 0; pos < len(s); {
 		i := strings.IndexByte(s[pos:], '<')
 		if i < 0 {
@@ -149,13 +154,25 @@ func pasteWrappers(s string) []pasteSpan {
 		_, value, _ := strings.Cut(tag, `id="`)
 		if tag[1] != '/' {
 			if strings.HasPrefix(s[end:], "\n") || strings.HasPrefix(s[end:], "\r\n") {
-				open, id = pasteSpan{i, end}, value
+				pairs = append(pairs, pair{open: pasteSpan{i, end}, previous: pending[value]})
+				pending[value] = len(pairs)
 			}
-		} else if value == id && i > 0 && s[i-1] == '\n' {
-			spans = append(spans, open, pasteSpan{i, end})
-			id = ""
+		} else if last := pending[value]; last > 0 && i > 0 && s[i-1] == '\n' {
+			p := &pairs[last-1]
+			p.close = pasteSpan{i, end}
+			pending[value] = p.previous
 		}
 		pos = end
+	}
+	// Only the outer pair is Claude's wrapper. Everything inside it is
+	// compared against the sent text, including any nested pairs.
+	var spans []pasteSpan
+	end := 0
+	for _, p := range pairs {
+		if p.close.end > 0 && p.open.start >= end {
+			spans = append(spans, p.open, p.close)
+			end = p.close.end
+		}
 	}
 	return spans
 }
