@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -36,18 +37,24 @@ const wholeWait = 2 * time.Second
 // format character (a zero-width space) is nothing. It reads in place, so
 // two messages are compared without a copy of either.
 type words struct {
-	s            string
-	i            int
-	began        bool // a letter was read
-	space        bool // a space comes before the next letter
-	literalPaste bool // read a matching user-supplied paste tag as text
+	s        string
+	i        int
+	began    bool        // a letter was read
+	space    bool        // a space comes before the next letter
+	wrappers []pasteSpan // paired delimiters in the transcript
 }
 
 // next is the next rune, ' ' for a space, -1 at the end.
 func (w *words) next() rune {
 	for w.i < len(w.s) {
 		c := w.s[w.i]
-		if c == '<' && !w.literalPaste || c == '[' {
+		if len(w.wrappers) > 0 && w.i == w.wrappers[0].start {
+			w.i = w.wrappers[0].end
+			w.wrappers = w.wrappers[1:]
+			w.space = w.began
+			continue
+		}
+		if c == '[' {
 			if n := markAt(w.s[w.i:]); n > 0 {
 				w.i += n
 				w.space = w.began
@@ -118,62 +125,67 @@ func markAt(s string) int {
 func isDigit(c byte) bool { return '0' <= c && c <= '9' }
 func isWord(c byte) bool  { return isDigit(c) || c == '_' || 'a' <= c|0x20 && c|0x20 <= 'z' }
 
-// sameWords is whether a and b have the same words, read as words reads
-// them; it stops at the first that differs.
-func sameWords(a, b string) bool {
-	x, y := words{s: a}, words{s: b}
-	for {
-		r := x.next()
-		if r != y.next() {
-			return false
-		}
-		if r < 0 {
-			return true
-		}
-	}
-}
+type pasteSpan struct{ start, end int }
 
-// sameWordsBut is sameWords with any of taken, each once, left out of a
-// where b doesn't hold it: an image file's path Claude Code took as the
-// image, as it says in a row after the message's (imageSources). n is
-// how many were left out. With none taken it is sameWords, no copy made.
-func sameWordsBut(a, b string, taken []string) (same bool, n int) {
-	if len(taken) == 0 {
-		return sameWords(a, b), 0
-	}
-	used := make([]bool, len(taken))
-	x, y := words{s: a}, words{s: b}
-	for {
-		if end := takenAt(x, y, taken, used); end > 0 {
-			x.i, x.space = end, x.began
-			n++
+// Claude's generated opening tag ends a line, and its matching closing
+// tag starts one. Remember their byte offsets without copying the paste.
+func pasteWrappers(s string) []pasteSpan {
+	var spans []pasteSpan
+	var open pasteSpan
+	var id string
+	for pos := 0; pos < len(s); {
+		i := strings.IndexByte(s[pos:], '<')
+		if i < 0 {
+			break
+		}
+		i += pos
+		pos = i + 1
+		n := markAt(s[i:])
+		if n == 0 {
 			continue
 		}
-		r := x.next()
-		if r != y.next() {
-			return false, n
+		end := i + n
+		tag := s[i:end]
+		_, value, _ := strings.Cut(tag, `id="`)
+		if tag[1] != '/' {
+			if strings.HasPrefix(s[end:], "\n") || strings.HasPrefix(s[end:], "\r\n") {
+				open, id = pasteSpan{i, end}, value
+			}
+		} else if value == id && i > 0 && s[i-1] == '\n' {
+			spans = append(spans, open, pasteSpan{i, end})
+			id = ""
 		}
-		if r < 0 {
-			return true, n
+		pos = end
+	}
+	return spans
+}
+
+// Claude can replace a lookalike opening angle with ASCII '<' when it
+// inserts the escape. The rest of the original spelling must compare equal.
+const pasteAngles = "<˂ᐸᚲ‹≮≺⊀⋖〈❬❮❰⟨⦑⦓⧼⩹⪦〈︿﹤＜𝈶≪⋘⪡⫷⟪︽"
+const closeAngles = ">˃ᐳ›≯≻⊁⋗〉❭❯❱⟩⧽〉﹀﹥＞𝈷"
+
+var pasteName = func() *regexp.Regexp {
+	var pattern strings.Builder
+	pattern.WriteString("^[^a-zA-Z0-9_" + pasteAngles + closeAngles + "-]*")
+	for i, c := range "pasted_content" {
+		if i > 0 {
+			pattern.WriteString(`[\p{Cf}\p{Mn}]*`)
+		}
+		if c == '_' {
+			pattern.WriteString(`[\p{Pc}\p{Pd}−]`)
+		} else {
+			fmt.Fprintf(&pattern, "(?i:[%c%c])", c, c+0xfee0)
 		}
 	}
-}
+	pattern.WriteString(`(?:[^a-zA-Z0-9_-]|$)`)
+	return regexp.MustCompile(pattern.String())
+}()
 
-// pasteName recognizes the literal ASCII spelling in Claude Code's paste
-// expansion. Match only the name boundary; the rest (including any id)
-// must still agree, rune for rune as words reads it.
-func pasteName(s string) bool {
-	s = strings.TrimPrefix(s, "/")
-	tail, ok := strings.CutPrefix(s, "pasted_content")
-	return ok && (tail == "" || tail[0] == '>' || tail[0] == '/' || tail[0] < utf8.RuneSelf && asciiSpace[tail[0]])
-}
-
-// sameNeutralizedWords retries a mismatch when the transcript contains a
-// paste escape. Only the recorded side can have gained a backslash. A
-// literal tag with an id looks like a generated wrapper on the sent side:
-// keep it as text when the recorded words are at its escaped opener.
-func sameNeutralizedWords(sent, recorded string, taken []string) (bool, int) {
-	x, y := words{s: sent}, words{s: recorded}
+// sameWordsBut compares the sent text literally at paste markers. Only
+// the recorded side can gain a wrapper or a neutralization backslash.
+func sameWordsBut(a, b string, taken []string, wrappers []pasteSpan) (bool, int) {
+	x, y := words{s: a}, words{s: b, wrappers: wrappers}
 	used := make([]bool, len(taken))
 	n := 0
 	for {
@@ -184,25 +196,17 @@ func sameNeutralizedWords(sent, recorded string, taken []string) (bool, int) {
 				continue
 			}
 		}
-		r := y.next()
-		x.literalPaste = false
-		if r == '<' || r == ' ' {
-			// On a space, next left the upcoming opener unread.
-			at := y.i
-			if r == '<' {
-				at--
-			}
-			tail, escaped := strings.CutPrefix(y.s[at:], `<\`)
-			x.literalPaste = escaped && pasteName(tail)
+		r, t := x.next(), y.next()
+		if t == '<' && strings.HasPrefix(y.s[y.i:], `\`) && strings.ContainsRune(pasteAngles, r) &&
+			!strings.HasPrefix(x.s[x.i:], `\`) && pasteName.MatchString(x.s[x.i:]) {
+			y.i++
+			continue
 		}
-		if x.next() != r {
+		if r != t {
 			return false, n
 		}
 		if r < 0 {
 			return true, n
-		}
-		if r == '<' && x.literalPaste && pasteName(x.s[x.i:]) {
-			y.i++ // leave an original backslash on both sides
 		}
 	}
 }
@@ -301,9 +305,11 @@ func wholeIn(sent string, images int, said []heardRow, taken []string) error {
 			unexplained = true
 			continue
 		}
-		same, n := sameWordsBut(sent, h.words, taken)
-		if !same && strings.Contains(h.words, `<\`) {
-			same, n = sameNeutralizedWords(sent, h.words, taken)
+		same, n := sameWordsBut(sent, h.words, taken, nil)
+		if !same && strings.Contains(h.words, `<pasted_content id="`) {
+			if wrappers := pasteWrappers(h.words); len(wrappers) > 0 {
+				same, n = sameWordsBut(sent, h.words, taken, wrappers)
+			}
 		}
 		if !same {
 			got = max(got, letters(h.words))
