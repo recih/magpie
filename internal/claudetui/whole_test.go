@@ -247,6 +247,7 @@ func TestWholeInNeutralizedPaste(t *testing.T) {
 		{"different word", `a <pasted_content> b`, `a <\pasted_content> c`, false},
 		{"unrelated slash", `a\b <pasted_content>`, `ab <\pasted_content>`, false},
 		{"other tag", `<pasted_contentx>`, `<\pasted_contentx>`, false},
+		{"changed Unicode suffix", `<pasted_content文>`, `<\pasted_content字>`, false},
 		{"partial name", `<pasted_conten`, `<\pasted_conten`, false},
 		{"truncated tag", `<pasted_content>`, `<\pasted_content`, false},
 	} {

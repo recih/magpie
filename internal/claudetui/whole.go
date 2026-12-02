@@ -165,7 +165,7 @@ func sameWordsBut(a, b string, taken []string) (same bool, n int) {
 func pasteName(s string) bool {
 	s = strings.TrimPrefix(s, "/")
 	tail, ok := strings.CutPrefix(s, "pasted_content")
-	return ok && (tail == "" || tail[0] == '>' || tail[0] == '/' || asciiSpace[tail[0]])
+	return ok && (tail == "" || tail[0] == '>' || tail[0] == '/' || tail[0] < utf8.RuneSelf && asciiSpace[tail[0]])
 }
 
 // sameNeutralizedWords retries a mismatch when the transcript contains a
