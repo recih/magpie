@@ -1,0 +1,53 @@
+name: Claude paste integrity
+on:
+  push:
+    branches: [ci/claude-paste-neutralization-check]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GOMAXPROCS: 1
+      GOFLAGS: -p=1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Reproduce the original failure with the regression test
+        run: |
+          git show 812b0cd38:internal/claudetui/whole.go > internal/claudetui/whole.go
+          if go test ./internal/claudetui -run '^TestWholeInNeutralizedPaste$/^bare$' -count=1 > "$RUNNER_TEMP/red.log" 2>&1; then exit 1; fi
+          cat "$RUNNER_TEMP/red.log"
+          grep -F 'Claude Code recorded the message otherwise than it was pasted' "$RUNNER_TEMP/red.log"
+          git restore internal/claudetui/whole.go
+      - name: Check fixed integrity, image handling and truncated input
+        run: go test ./internal/claudetui -parallel 1 -run 'Test(WholeIn|WordsSkipRange|HeardTaken|ImageSources|ShimCutMessageIsUnpastable|Hold$)' -count=1 -v
+      - name: Build offline comparator
+        run: |
+          cat > internal/claudetui/ci_compare.go <<'GO'
+          package claudetui
+          func OfflineWhole(sent, recorded string) bool {
+            return wholeIn(sent, 0, []heardRow{{words: recorded}}, nil) == nil
+          }
+          GO
+          mkdir -p cmd/offline-compare
+          cat > cmd/offline-compare/main.go <<'GO'
+          package main
+          import ("encoding/json"; "os"; "github.com/yetone/magpie/internal/claudetui")
+          func main() {
+            var input struct{ Sent, Recorded string }
+            if json.NewDecoder(os.Stdin).Decode(&input) != nil { os.Exit(2) }
+            json.NewEncoder(os.Stdout).Encode(claudetui.OfflineWhole(input.Sent, input.Recorded))
+          }
+          GO
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/paste-compare" ./cmd/offline-compare
+      - uses: actions/upload-artifact@v4
+        with:
+          name: paste-compare-linux-amd64
+          path: ${{ runner.temp }}/paste-compare
+          retention-days: 2
