@@ -631,7 +631,8 @@ are compared with the words pasted, white space, Claude Code's
 in place with no copy; the paths of images Claude Code says it took
 (`[Image: source: <path>]` meta rows) are left out, and the images are
 counted. The sent side keeps literal paste tags and their ids. On the transcript
-side the check recognizes matching opening and closing wrapper lines. It
+side the check skips the outer matching wrapper lines of each paste. Nested
+tag lines and their ids are compared as user text, even when unescaped. It
 also accepts the escape Claude Code 2.1.334 adds to paste-tag spellings,
 including changes from a fullwidth opening angle to an ASCII opening
 angle followed by a backslash. The tag text after the opener is still

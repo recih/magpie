@@ -231,6 +231,7 @@ func TestImageSources(t *testing.T) {
 func TestWholeInNeutralizedPaste(t *testing.T) {
 	const open = "<pasted_content id=\"a123\">\n"
 	const close = "\n</pasted_content id=\"a123\">"
+	const literal = "<pasted_content id=\"doc\">\nexample\n</pasted_content id=\"doc\">"
 	for _, tc := range []struct {
 		name, sent, got string
 		ok              bool
@@ -238,6 +239,11 @@ func TestWholeInNeutralizedPaste(t *testing.T) {
 		{"bare", "中文 <pasted_content> 😀", `中文 <\pasted_content> 😀`, true},
 		{"closing", "</pasted_content>", `<\/pasted_content>`, true},
 		{"nested ids", `<pasted_content id="ab"><pasted_content>x</pasted_content></pasted_content id="ab">`, `<\pasted_content id="ab"><\pasted_content>x<\/pasted_content><\/pasted_content id="ab">`, true},
+		{"literal pair inside wrapper", literal, literal, true},
+		{"literal pair with wrapper id", open + "example" + close, open + "example" + close, true},
+		{"changed inner id", literal, strings.ReplaceAll(literal, "doc", "other"), false},
+		{"lost inner tags", literal, "example", false},
+		{"lost inner text", literal, strings.ReplaceAll(literal, "example", ""), false},
 		{"mixed", `typed <pasted_content> and <pasted_content id="abc">`, `typed <pasted_content> and <\pasted_content id="abc">`, true},
 		{"already escaped", `<\pasted_content> <pasted_content>`, `<\pasted_content> <\pasted_content>`, true},
 		{"extra slash", `<\pasted_content>`, `<\\pasted_content>`, false},
