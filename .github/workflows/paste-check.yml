@@ -10,7 +10,8 @@ jobs:
     timeout-minutes: 25
     env:
       GOMAXPROCS: 1
-      GOFLAGS: -p=1
+      GOFLAGS: -p=1 -tags=nogui
+      CGO_ENABLED: '0'
     steps:
       - uses: actions/checkout@v4
         with:
