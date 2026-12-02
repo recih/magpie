@@ -225,3 +225,45 @@ func TestImageSources(t *testing.T) {
 		}
 	}
 }
+
+// The recorded spellings here come from Claude Code 2.1.334's offline
+// paste expansion. The surrounding paste tags are Claude Code's own.
+func TestWholeInNeutralizedPaste(t *testing.T) {
+	const open = "<pasted_content id=\"a123\">\n"
+	const close = "\n</pasted_content id=\"a123\">"
+	for _, tc := range []struct {
+		name, sent, got string
+		ok              bool
+	}{
+		{"bare", "中文 <pasted_content> 😀", `中文 <\pasted_content> 😀`, true},
+		{"closing", "</pasted_content>", `<\/pasted_content>`, true},
+		{"nested ids", `<pasted_content id="ab"><pasted_content>x</pasted_content></pasted_content id="ab">`, `<\pasted_content id="ab"><\pasted_content>x<\/pasted_content><\/pasted_content id="ab">`, true},
+		{"mixed", `typed <pasted_content> and <pasted_content id="abc">`, `typed <pasted_content> and <\pasted_content id="abc">`, true},
+		{"already escaped", `<\pasted_content> <pasted_content>`, `<\pasted_content> <\pasted_content>`, true},
+		{"extra slash", `<\pasted_content>`, `<\\pasted_content>`, false},
+		{"slash removed", `<\pasted_content>`, `<pasted_content>`, false},
+		{"different id", `<pasted_content id="ab">`, `<\pasted_content id="ac">`, false},
+		{"missing word", `a <pasted_content> b`, `a <\pasted_content>`, false},
+		{"different word", `a <pasted_content> b`, `a <\pasted_content> c`, false},
+		{"unrelated slash", `a\b <pasted_content>`, `ab <\pasted_content>`, false},
+		{"other tag", `<pasted_contentx>`, `<\pasted_contentx>`, false},
+		{"partial name", `<pasted_conten`, `<\pasted_conten`, false},
+		{"truncated tag", `<pasted_content>`, `<\pasted_content`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := wholeIn(tc.sent, 0, []heardRow{{open + tc.got + close, 0}}, nil)
+			if (err == nil) != tc.ok {
+				t.Fatalf("wholeIn = %v, want accepted %v", err, tc.ok)
+			}
+		})
+	}
+	const sent = "look at /tmp/image.png <pasted_content>"
+	row := heardRow{open + `look at <\pasted_content>` + close, 2}
+	if err := wholeIn(sent, 1, []heardRow{row}, []string{"/tmp/image.png"}); err != nil {
+		t.Fatal(err)
+	}
+	row.images--
+	if err := wholeIn(sent, 1, []heardRow{row}, []string{"/tmp/image.png"}); err == nil {
+		t.Fatal("accepted a missing image")
+	}
+}

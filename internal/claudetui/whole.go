@@ -36,17 +36,18 @@ const wholeWait = 2 * time.Second
 // format character (a zero-width space) is nothing. It reads in place, so
 // two messages are compared without a copy of either.
 type words struct {
-	s     string
-	i     int
-	began bool // a letter was read
-	space bool // a space comes before the next letter
+	s            string
+	i            int
+	began        bool // a letter was read
+	space        bool // a space comes before the next letter
+	literalPaste bool // read a matching user-supplied paste tag as text
 }
 
 // next is the next rune, ' ' for a space, -1 at the end.
 func (w *words) next() rune {
 	for w.i < len(w.s) {
 		c := w.s[w.i]
-		if c == '<' || c == '[' {
+		if c == '<' && !w.literalPaste || c == '[' {
 			if n := markAt(w.s[w.i:]); n > 0 {
 				w.i += n
 				w.space = w.began
@@ -158,6 +159,54 @@ func sameWordsBut(a, b string, taken []string) (same bool, n int) {
 	}
 }
 
+// pasteName recognizes the literal ASCII spelling in Claude Code's paste
+// expansion. Match only the name boundary; the rest (including any id)
+// must still agree, rune for rune as words reads it.
+func pasteName(s string) bool {
+	s = strings.TrimPrefix(s, "/")
+	tail, ok := strings.CutPrefix(s, "pasted_content")
+	return ok && (tail == "" || tail[0] == '>' || tail[0] == '/' || asciiSpace[tail[0]])
+}
+
+// sameNeutralizedWords retries a mismatch when the transcript contains a
+// paste escape. Only the recorded side can have gained a backslash. A
+// literal tag with an id looks like a generated wrapper on the sent side:
+// keep it as text when the recorded words are at its escaped opener.
+func sameNeutralizedWords(sent, recorded string, taken []string) (bool, int) {
+	x, y := words{s: sent}, words{s: recorded}
+	used := make([]bool, len(taken))
+	n := 0
+	for {
+		if len(taken) > 0 {
+			if end := takenAt(x, y, taken, used); end > 0 {
+				x.i, x.space = end, x.began
+				n++
+				continue
+			}
+		}
+		r := y.next()
+		x.literalPaste = false
+		if r == '<' || r == ' ' {
+			// On a space, next left the upcoming opener unread.
+			at := y.i
+			if r == '<' {
+				at--
+			}
+			tail, escaped := strings.CutPrefix(y.s[at:], `<\`)
+			x.literalPaste = escaped && pasteName(tail)
+		}
+		if x.next() != r {
+			return false, n
+		}
+		if r < 0 {
+			return true, n
+		}
+		if r == '<' && x.literalPaste && pasteName(x.s[x.i:]) {
+			y.i++ // leave an original backslash on both sides
+		}
+	}
+}
+
 // takenAt is where in x's words one of taken not yet used ends, quoted or
 // not, when it is x's next word whole and y doesn't go on with it (Claude
 // Code left it there): 0 when none is.
@@ -253,6 +302,9 @@ func wholeIn(sent string, images int, said []heardRow, taken []string) error {
 			continue
 		}
 		same, n := sameWordsBut(sent, h.words, taken)
+		if !same && strings.Contains(h.words, `<\`) {
+			same, n = sameNeutralizedWords(sent, h.words, taken)
+		}
 		if !same {
 			got = max(got, letters(h.words))
 			continue

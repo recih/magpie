@@ -630,7 +630,10 @@ are compared with the words pasted, white space, Claude Code's
 `<pasted_content>` tags, `[Image #N]` marks and format characters aside,
 in place with no copy; the paths of images Claude Code says it took
 (`[Image: source: <path>]` meta rows) are left out, and the images are
-counted. What Claude Code answers meanwhile is held (`hold`) for up to
+counted. If the words differ, the check also accepts the backslash Claude
+Code 2.1.334 inserts after `<` in a literal `<pasted_content>` or
+`</pasted_content>` tag. An id on the escaped tag is compared as user
+text; the generated paste wrappers are still skipped. What Claude Code answers meanwhile is held (`hold`) for up to
 `wholeWait`. A message that isn't whole ends the turn as `Unpastable`
 before any of its reply, so the bridge asks it again as `-p`, as an image
 not taken; on Windows 10's own ConPTY the error says a `conpty` folder
