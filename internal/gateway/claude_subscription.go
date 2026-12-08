@@ -3383,6 +3383,16 @@ func (b *subscriptionBridge) branch(req *Request, owner string) (*savedSession, 
 				at, seq, said = l.uuid, l.seq, l.told
 			}
 		}
+		// A retry can arrive after another caller took the run. A cut
+		// cannot split a session line shared by several calls.
+		if at != "" {
+			for id, line := range lines {
+				if line.uuid == at && !slices.Contains(calls, id) {
+					why = "the session line also contains a call missing from the reply"
+					return "", 0, "", nil
+				}
+			}
+		}
 		return
 	}
 	var found *savedSession
@@ -6694,19 +6704,7 @@ func (b *subscriptionBridge) match(req *Request) (*subscriptionRun, []Part, stri
 		return nil, nil, ""
 	}
 	fresh[0].Images = append(loose, fresh[0].Images...)
-	// the calls the results answer: those of the assistant's last turn
 	var calls []Part
-	k := i
-	for k > 0 && req.Messages[k-1].Role == "assistant" {
-		k--
-	}
-	for _, m := range req.Messages[k:i] {
-		for _, p := range m.Parts {
-			if p.Kind == ToolCall {
-				calls = append(calls, p)
-			}
-		}
-	}
 	var before map[string]bool // the conversation as it stood after each message
 	why := noRunWaiting
 	// Claude emits message_stop just before its MCP calls are all scheduled.
@@ -6731,6 +6729,7 @@ func (b *subscriptionBridge) match(req *Request) (*subscriptionRun, []Part, stri
 			return found, fresh, byExactID
 		}
 		if before == nil {
+			calls = replyToolCalls(req.Messages[:i])
 			before = map[string]bool{}
 			h := sha256.New()
 			hashMessages(h, req.Messages, func(int) { before[hex.EncodeToString(h.Sum(nil))] = true })
@@ -6743,6 +6742,67 @@ func (b *subscriptionBridge) match(req *Request) (*subscriptionRun, []Part, stri
 		time.Sleep(25 * time.Millisecond)
 	}
 	return nil, nil, why
+}
+
+// replyToolCalls reads the last assistant turn, which a client can split
+// across several messages. msgs ends just before the results.
+func replyToolCalls(msgs []Message) []Part {
+	i := len(msgs)
+	var calls []Part
+	k := i
+	for k > 0 && msgs[k-1].Role == "assistant" {
+		k--
+	}
+	for _, m := range msgs[k:i] {
+		for _, p := range m.Parts {
+			if p.Kind == ToolCall {
+				calls = append(calls, p)
+			}
+		}
+	}
+	return calls
+}
+
+// A broken stream can leave the client with just the first of several
+// calls. Count calls in its reply, not results or MCP callbacks: either
+// can arrive later. A result alone tells us nothing about the reply.
+func (r *subscriptionRun) releasePartialReply(msgs []Message, results []Part) (visible, emitted int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.shown) < 2 {
+		return 0, 0
+	}
+	for len(msgs) > 0 && msgs[len(msgs)-1].Role != "assistant" {
+		msgs = msgs[:len(msgs)-1]
+	}
+	seen := make(map[string]bool)
+	for _, c := range replyToolCalls(msgs) {
+		seen[c.ID] = true
+	}
+	if len(seen) == 0 {
+		return 0, 0
+	}
+	// A result also proves the client knows its call, even when a client
+	// omits the corresponding block from the assistant message.
+	for _, result := range results {
+		seen[result.CallID] = true
+	}
+	for _, call := range r.shown {
+		if seen[call.id] {
+			visible++
+		}
+	}
+	if visible == 0 || visible == len(r.shown) || visible != len(seen) {
+		return 0, 0
+	}
+	// Keep the run for a complete fork, without extending its deadline
+	// on each retry. Set the timer before another caller can claim it.
+	if r.timer != nil && time.Until(r.ends) > parkLongest {
+		r.ends = time.Now().Add(parkLongest)
+		r.timer.Reset(parkLongest)
+	}
+	r.resuming = false
+	return visible, len(r.shown)
 }
 
 // remap finds the run a client's results are for when the client named the
@@ -8394,6 +8454,15 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 		run.released()
 		run, how = nil, ""
 	}
+	// A cut at the last visible call can include the missing call on the
+	// same session line. Continue from the client's history instead.
+	partial := false
+	if run != nil && name == "Claude Code" && how == byExactID {
+		if visible, emitted := run.releasePartialReply(req.Messages, results); emitted > 0 {
+			partial = true
+			run, how = nil, fmt.Sprintf("partial tool reply (%d of %d calls visible, %d results), continuing from client history", visible, emitted, len(results))
+		}
+	}
 	// the client offers a tool the run's agent was never told of, as Claude
 	// Code's ToolSearch loads a deferred one mid-turn: the run is handed it
 	// with the results, as its MCP server's tools changed. A run started
@@ -8448,7 +8517,7 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 		}
 		log.Printf("%s on %s: tool results %s", name, model, how)
 	}
-	if run == nil && name == "Claude Code" {
+	if run == nil && name == "Claude Code" && !partial {
 		var why string
 		if req.branch, why = s.subscription.branch(req, owner); req.branch == nil && why != "" {
 			// what the match was, never what was said

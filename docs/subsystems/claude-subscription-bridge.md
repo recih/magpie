@@ -2397,6 +2397,15 @@ there and gets a run started anew (`answeredElsewhere` in the log). It is
 never refused: Claude Code doesn't retry a 409, and the agent that sent it
 stops (ylorn on Discord).
 
+A stream can break after only some calls reach the client. When the
+last assistant turn and its results identify a strict subset of the
+calls shown by a matched run, `releasePartialReply` leaves its waiters
+for a complete request for at most five more minutes. This request goes
+on from client history, including the completed results. A session cut
+cannot separate calls on the same line. When all calls are visible,
+their results can still arrive incrementally. A late MCP callback does
+not affect this decision.
+
 Such a run doesn't start from the whole conversation (`branch`). Told in
 one message, the conversation is a prefix the cache has never seen, so a
 900K conversation was written to the cache again for each fork. Aisiverto

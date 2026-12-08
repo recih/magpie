@@ -28,7 +28,11 @@ func TestClaudePartialToolReply(t *testing.T) {
 			}
 			lead := h.started[0]
 			lead.noteLines("both", "", "m", []string{"edit", "bash"})
+			lead.mu.Lock()
 			lead.sessionID, lead.sessions = "lead", []string{t.TempDir()}
+			lead.timer = time.AfterFunc(runTimeout, func() { lead.abort() })
+			lead.ends = time.Now().Add(runTimeout)
+			lead.mu.Unlock()
 			h.first = func(run *subscriptionRun, req *Request) {
 				if req.branch != nil || len(req.Messages) != 3 {
 					t.Error("recovery reused the incomplete native turn or lost client history")
@@ -39,26 +43,37 @@ func TestClaudePartialToolReply(t *testing.T) {
 				}
 				h.says(run, "recovered")
 			}
-			// Let the old code return a reply instead of hanging the test.
-			stop := make(chan struct{})
-			defer close(stop)
+			// The old code delivered the partial result here. Finish that
+			// segment so the regression fails without waiting for a timeout.
 			go func() {
-				select {
-				case <-stop:
-				case _, ok := <-waiters[0]:
-					if ok {
-						h.says(lead, "wrong run")
-					}
+				if resultOf(t, waiters[0]) != "lead result" {
+					h.says(lead, "wrong run")
+					return
 				}
+				if tc.all && resultOf(t, waiters[1]) != "second" {
+					t.Error("the lead lost its second result")
+				}
+				h.says(lead, "continued")
 			}()
-			got := h.ask(user, remapCalls("edit={}"), remapResults("edit=done"))
-			if len(got) != 1 || got[0] != "text recovered" || h.runs() != 2 {
-				t.Fatalf("partial reply resumed the original run: %v", got)
+			var deadline time.Time
+			for attempt := 0; attempt < 2; attempt++ {
+				got := h.ask(user, remapCalls("edit={}"), remapResults("edit=done"))
+				if len(got) != 1 || got[0] != "text recovered" || h.runs() != 2+attempt {
+					t.Fatalf("partial reply resumed the original run: %v", got)
+				}
+				lead.mu.Lock()
+				waiting := !lead.resuming && lead.segment == nil && lead.pending["edit"] != nil
+				ends := lead.ends
+				lead.mu.Unlock()
+				if !waiting || time.Until(ends) > parkLongest || attempt > 0 && ends.After(deadline) {
+					t.Fatal("the partial request consumed the lead or extended its wait")
+				}
+				deadline = ends
 			}
-			lead.mu.Lock()
-			defer lead.mu.Unlock()
-			if lead.resuming || lead.segment != nil || lead.pending["edit"] == nil || lead.early["bash"].Content != nil {
-				t.Error("the original run must remain available for a complete fork")
+			h.first = nil
+			got := h.ask(user, remapCalls("edit={}", "bash={}"), remapResults("edit=lead result", "bash=second"))
+			if len(got) != 1 || got[0] != "text continued" || h.runs() != 3 {
+				t.Fatalf("complete lead reply: %v", got)
 			}
 		})
 	}
@@ -80,16 +95,8 @@ func TestClaudeVisibleToolCalls(t *testing.T) {
 			results = append(results, "b=second")
 		}
 		go func() {
-			select {
-			case r, ok := <-waiters[0]:
-				if !ok {
-					return
-				}
-				if r.Content[0]["text"] != "first" {
-					t.Error("wrong first result")
-				}
-			case <-time.After(3 * time.Second):
-				t.Error("first result not delivered")
+			if resultOf(t, waiters[0]) != "first" {
+				t.Error("wrong first result")
 			}
 			if both && resultOf(t, waiters[1]) != "second" {
 				t.Error("wrong second result")
