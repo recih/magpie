@@ -1,0 +1,30 @@
+name: Partial tool results
+on:
+  push:
+    branches: [ci/partial-tool-result-recovery]
+permissions:
+  contents: read
+jobs:
+  gateway:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      GOMAXPROCS: 1
+      GOFLAGS: -p=1 -tags=nogui
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 30
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Reproduce on upstream
+        run: |
+          git show 003ea565e:internal/gateway/claude_subscription.go > internal/gateway/claude_subscription.go
+          if go test ./internal/gateway -parallel 1 -run '^TestClaude(PartialToolReply|VisibleToolCalls)$' -timeout 2m -count=1 -v > "$RUNNER_TEMP/red" 2>&1; then exit 1; fi
+          cat "$RUNNER_TEMP/red"
+          grep -F 'partial reply resumed the original run' "$RUNNER_TEMP/red"
+          git restore internal/gateway/claude_subscription.go
+      - name: Verify recovery and neighbouring paths
+        if: hashFiles('internal/gateway/claude_subscription.go') != '' && !contains(github.event.head_commit.message, 'baseline only')
+        run: go test ./internal/gateway -parallel 1 -run '^Test(Claude(PartialToolReply|VisibleToolCalls|Fork|BranchForSummary|ReplacementAfterCancel|WaitForCancelledTurn|TUIToolLoopCarries|TUISafeguards|TurnSentAgain|CancelledColdReplay)|RewrittenToolIDs|ResultForACallNotMadeYet|RewrittenRunWaits)' -count=1 -timeout 6m -v
