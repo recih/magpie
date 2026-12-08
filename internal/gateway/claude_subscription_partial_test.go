@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -33,9 +34,13 @@ func TestClaudePartialToolReply(t *testing.T) {
 			lead.timer = time.AfterFunc(runTimeout, func() { lead.abort() })
 			lead.ends = time.Now().Add(runTimeout)
 			lead.mu.Unlock()
+			var guards string
 			h.first = func(run *subscriptionRun, req *Request) {
+				if guards != "null" && string(req.Safeguards) != guards {
+					t.Error("recovery lost the request's safeguards")
+				}
 				if req.branch != nil || len(req.Messages) != 3 {
-					t.Error("recovery reused the incomplete native turn or lost client history")
+					t.Fatal("recovery reused the incomplete native turn or lost client history")
 				}
 				last := req.Messages[len(req.Messages)-1].Parts
 				if len(last) != 1 || last[0].Kind != ToolResult || last[0].CallID != "edit" || last[0].Text != "done" {
@@ -46,7 +51,11 @@ func TestClaudePartialToolReply(t *testing.T) {
 			// The old code delivered the partial result here. Finish that
 			// segment so the regression fails without waiting for a timeout.
 			go func() {
-				if resultOf(t, waiters[0]) != "lead result" {
+				result, ok := <-waiters[0]
+				if !ok {
+					return
+				}
+				if result.Content[0]["text"] != "lead result" {
 					h.says(lead, "wrong run")
 					return
 				}
@@ -57,7 +66,11 @@ func TestClaudePartialToolReply(t *testing.T) {
 			}()
 			var deadline time.Time
 			for attempt := 0; attempt < 2; attempt++ {
-				got := h.ask(user, remapCalls("edit={}"), remapResults("edit=done"))
+				guards = "null"
+				if attempt == 1 {
+					guards = strings.ReplaceAll(guardsAt(0, ""), "toolu_01Capture000", "edit")
+				}
+				got := h.askWithSafeguards(guards, user, remapCalls("edit={}"), remapResults("edit=done"))
 				if len(got) != 1 || got[0] != "text recovered" || h.runs() != 2+attempt {
 					t.Fatalf("partial reply resumed the original run: %v", got)
 				}
@@ -113,5 +126,28 @@ func TestClaudeVisibleToolCalls(t *testing.T) {
 		if waiting == both {
 			t.Fatalf("both=%v: second waiting=%v", both, waiting)
 		}
+	}
+}
+
+// Once another request has claimed the run, a retry looks for a branch
+// on disk. Cutting after the first call would also include the second.
+func TestClaudePartialToolReplyBranch(t *testing.T) {
+	b := newSubscriptionBridge()
+	user := Message{Role: "user", Parts: []Part{{Kind: Text, Text: "two calls"}}}
+	run := &subscriptionRun{sessionID: "lead", sessions: []string{t.TempDir()}, tui: true, resuming: true, told: historyKey([]Message{user})}
+	b.runs["lead"] = run
+	run.noteLines("both", "", "m", []string{"edit", "bash"})
+	run.park()
+	req := &Request{Messages: []Message{user,
+		{Role: "assistant", Parts: []Part{{Kind: ToolCall, ID: "edit"}}},
+		{Role: "user", Parts: []Part{{Kind: ToolResult, CallID: "edit", Text: "done"}}},
+	}}
+	if branch, _ := b.branch(req, ""); branch != nil {
+		t.Fatal("the branch would restore a call the client never saw")
+	}
+	req.Messages[1].Parts = append(req.Messages[1].Parts, Part{Kind: ToolCall, ID: "bash"})
+	req.Messages[2].Parts = append(req.Messages[2].Parts, Part{Kind: ToolResult, CallID: "bash", Text: "second"})
+	if branch, why := b.branch(req, ""); branch == nil || branch.cut != "both" {
+		t.Fatalf("complete fork lost its session: %s", why)
 	}
 }
